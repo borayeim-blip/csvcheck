@@ -62,8 +62,26 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
 
     def test_nul(self):
-        result = validate_csv("a\nfoo\x00bar\n")
-        self.assertEqual(result["issues"][0]["code"], "nul_character")
+        cases = [
+            ("secret\x00header\n1", 1),
+            ("a\nsecret\x00cell\n", 2),
+            ('a,b\r\n1,"secret\r\ncell\x00"\r\n', 3),
+            ('a\r"secret\rnext\x00"\n', 3),
+            ("a\nsecret\x00cell\nnext\x00", 2),
+        ]
+        for data, line in cases:
+            with self.subTest(line=line), patch("csvcheck.cli.csv.reader", side_effect=AssertionError("NUL input must not reach the reader")):
+                result = validate_csv(data)
+                self.assertFalse(result["valid"])
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["data_records"], 0)
+                self.assertEqual(result["header_columns"], 0)
+                self.assertEqual(result["issue_count"], 1)
+                self.assertEqual(result["issues"], [{
+                    "record": None, "line": line, "column": None,
+                    "code": "nul_character", "expected_type": None,
+                }])
+                self.assertNotIn("secret", json.dumps(result))
 
     def test_limits(self):
         old = csv.field_size_limit()
@@ -110,6 +128,20 @@ class FileAndCLITests(unittest.TestCase):
         self.assertEqual(self.run_cli(["--type", "id=integer"], 1)["issue_count"], 1)
         self.path.write_text('id\n"private\n', encoding="utf-8")
         self.assertFalse(self.run_cli([], 2)["complete"])
+
+    def test_nul_cli_incomplete_and_position(self):
+        self.path.write_bytes(b"secret\r\n\x00cell\r\n")
+        result = self.run_cli([], 2)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["issues"][0]["line"], 2)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main([str(self.path)]), 2)
+        output = out.getvalue()
+        self.assertIn("INCOMPLETE", output)
+        self.assertIn("line 2: nul_character", output)
+        self.assertNotIn("record None", output)
+        self.assertNotIn("secret", output)
 
     def test_schema_configuration(self):
         self.path.write_text("id\n1\n", encoding="utf-8")
