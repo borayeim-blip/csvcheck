@@ -27,7 +27,7 @@ class InputError(ValueError):
 
 @dataclass(frozen=True)
 class Issue:
-    record: int
+    record: int | None
     line: int
     column: int | None
     code: str
@@ -93,7 +93,7 @@ def validate_csv(text: str, *, delimiter: str = ",",
     records = 0
     columns = 0
 
-    def add(record: int, line: int, column: int | None, code: str, expected_type: str | None = None) -> None:
+    def add(record: int | None, line: int, column: int | None, code: str, expected_type: str | None = None) -> None:
         nonlocal total
         total += 1
         if len(issues) < MAX_ISSUES:
@@ -104,6 +104,16 @@ def validate_csv(text: str, *, delimiter: str = ",",
                 "header_columns": columns, "data_records": records,
                 "issue_count": total, "issues_truncated": total > len(issues),
                 "issues": [asdict(issue) for issue in issues]}
+
+    # Python 3.10's CSV reader rejects NUL before delivering a record; newer
+    # versions accept it. Reject the first NUL before parsing on every version.
+    # Its physical line is well-defined, but logical record/column are unknown.
+    nul = text.find("\x00")
+    if nul != -1:
+        line = 1 + sum(1 for _ in re.finditer(r"\r\n|\r|\n", text[:nul]))
+        add(None, line, None, "nul_character")
+        complete = False
+        return report()
 
     previous_limit = csv.field_size_limit(MAX_FIELD)
     try:
@@ -129,8 +139,6 @@ def validate_csv(text: str, *, delimiter: str = ",",
         for i, name in enumerate(header, 1):
             if not name.strip():
                 add(1, 1, i, "empty_header")
-            if "\x00" in name:
-                add(1, 1, i, "nul_character")
             if name in positions:
                 duplicates.add(name)
                 add(1, 1, i, "duplicate_header")
@@ -163,9 +171,6 @@ def validate_csv(text: str, *, delimiter: str = ",",
                 break
             if len(row) != columns:
                 add(record, line, None, "wrong_column_count")
-            for i, value in enumerate(row, 1):
-                if "\x00" in value:
-                    add(record, line, i, "nul_character")
             for i, kind in typed:
                 if i <= len(row) and not _valid_type(row[i-1], kind, allow_empty):
                     add(record, line, i, "invalid_type", kind)
@@ -219,7 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         print("VALID" if report["valid"] else ("INVALID" if report["complete"] else "INCOMPLETE"))
         print(f"Header columns: {report['header_columns']} | Data records examined: {report['data_records']} | Issues: {report['issue_count']}")
         for issue in report["issues"]:
-            position = f"record {issue['record']}, line {issue['line']}"
+            position = f"line {issue['line']}"
+            if issue["record"] is not None:
+                position = f"record {issue['record']}, {position}"
             if issue["column"] is not None:
                 position += f", column {issue['column']}"
             detail = f" (expected {issue['expected_type']})" if issue["expected_type"] else ""
